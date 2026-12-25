@@ -685,7 +685,7 @@ class TestZeroHardcoding(unittest.TestCase):
         (115, 97, 110, 100, 114, 111, 110, 101), (99, 111, 108, 117, 109, 98, 105, 110, 97),
         (110, 97, 103, 97, 116, 111), (97, 115, 116, 114, 97, 108), (109, 117, 115, 101),
         (26143, 38083), (38083, 20848), (26705, 22810, 28142), (38271, 38376), (29577, 29392))]
-    SKIP_DIRS = {".git", "secrets", "data"}
+    SKIP_DIRS = {".git", "secrets", "data", "__pycache__"}
 
     def files(self):
         for dirpath, dirnames, filenames in os.walk(ROOT):

@@ -1,0 +1,27 @@
+# Local configuration and runtime data never go into the repository.
+config.json
+.env
+.env.*
+!.env.example
+
+# Databases
+data/
+*.db
+*.db-*
+*.sqlite*
+
+# Credentials
+secrets/*
+!secrets/.gitkeep
+tokens.json
+*token*.json
+*.token
+*.key
+
+# Backups, caches, logs
+backup-*/
+__pycache__/
+*.pyc
+*.bak
+*.bak-*
+*.log

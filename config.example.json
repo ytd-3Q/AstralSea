@@ -1,0 +1,28 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8787,
+  "db_path": "data/board.db",
+  "token_dir": "secrets",
+  "tokens_file": "tokens.json",
+  "seat_key_file": "seat.key",
+  "lease_ttl_sec": 1800,
+  "confirm_ttl_sec": 259200,
+  "ticket_ttl_sec": 120,
+  "decision_confirmed_by": "host",
+  "legacy_null_claimer_role": "worker",
+  "resident_messages": {
+    "backend": "sqlite",
+    "limit": 10
+  },
+  "seats": [
+    {"role": "admin",   "actor_id": "chair",  "label": "Chair",  "seat": true, "guest": false, "resident_board": true},
+    {"role": "worker",  "actor_id": "worker", "label": "Worker", "seat": true, "guest": false, "resident_board": true},
+    {"role": "student", "actor_id": "member", "label": "Member", "seat": true, "guest": false, "resident_board": true},
+    {"role": "guest",   "actor_id": "guest",  "label": "Guest",  "seat": true, "guest": true,  "resident_board": true}
+  ],
+  "session_tickets": {
+    "enabled": true,
+    "seats": {},
+    "default": {"role_prefix": "practice-", "actor_prefix": "guest-", "seat": true, "guest": false, "resident_board": false}
+  }
+}

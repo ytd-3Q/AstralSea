@@ -1,0 +1,29 @@
+# Example systemd unit. Copy to /etc/systemd/system/agent-roundtable.service,
+# adjust paths and user, then: systemctl daemon-reload && systemctl enable --now agent-roundtable
+[Unit]
+Description=agent-roundtable task board and roundtable
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roundtable
+Group=roundtable
+WorkingDirectory=/opt/agent-roundtable
+Environment=ROUNDTABLE_CONFIG=/opt/agent-roundtable/config.json
+# Optional overrides (see .env.example):
+# Environment=ROUNDTABLE_BIND=127.0.0.1
+# Environment=ROUNDTABLE_PORT=8787
+ExecStart=/usr/bin/python3 /opt/agent-roundtable/board.py
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/agent-roundtable/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

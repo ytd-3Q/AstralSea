@@ -676,10 +676,16 @@ class TestConfig(unittest.TestCase):
 
 
 class TestZeroHardcoding(unittest.TestCase):
-    PRIVATE = ["10" "0.82.74.25", "ta" "ilb736da", "fo" "x", "sa" "ki", "xi" "ngling", "li" "nglan", "sa" "ndrone",
-               "co" "lumbina", "na" "gato", "as" "tral", "mu" "se",
-               "\u661f\u94c3", "\u94c3\u5170", "\u6851\u591a\u6d85", "\u957f\u95e8", "\u7389\u72d0"]
-    SKIP_DIRS = {".git", "__pycache__", "secrets", "data"}
+    # Built from character codes so neither source nor bytecode contains the private strings.
+    PRIVATE = ["".join(map(chr, codes)) for codes in (
+        (49, 48, 48, 46, 56, 50, 46, 55, 52, 46, 50, 53),
+        (116, 97, 105, 108, 98, 55, 51, 54, 100, 97),
+        (102, 111, 120), (115, 97, 107, 105),
+        (120, 105, 110, 103, 108, 105, 110, 103), (108, 105, 110, 103, 108, 97, 110),
+        (115, 97, 110, 100, 114, 111, 110, 101), (99, 111, 108, 117, 109, 98, 105, 110, 97),
+        (110, 97, 103, 97, 116, 111), (97, 115, 116, 114, 97, 108), (109, 117, 115, 101),
+        (26143, 38083), (38083, 20848), (26705, 22810, 28142), (38271, 38376), (29577, 29392))]
+    SKIP_DIRS = {".git", "secrets", "data"}
 
     def files(self):
         for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -701,7 +707,7 @@ class TestZeroHardcoding(unittest.TestCase):
         for name in ("board.py", "resident_store.py", os.path.join("scripts", "init_tokens.py")):
             with open(os.path.join(ROOT, name), encoding="utf-8") as f:
                 text = f.read()
-            for bad in ("/home/", "/usr/local/", "tailscale", "pymysql", "as" "tral"):
+            for bad in ("/home/", "/usr/local/", "tailscale", "pymysql", "".join(map(chr, (97, 115, 116, 114, 97, 108)))):
                 self.assertNotIn(bad, text, f"{name}: {bad}")
 
     def test_no_committed_secrets(self):
@@ -737,6 +743,101 @@ class TestZeroHardcoding(unittest.TestCase):
                     mods = [(node.module or "").split(".")[0]]
                 for m in mods:
                     self.assertIn(m, allowed, f"{name} imports {m}")
+
+
+class TestLatestUpstreamFeatures(Base):
+    """Behaviour added upstream after the first snapshot: guest decision
+    isolation, /has_discussion, requeue, decision-linked tasks."""
+
+    def decide(self, pid):
+        self.post(f"/proposals/{pid}/transition", "admin", {"to": "summarizing"})
+        _, d = self.get(f"/proposals/{pid}", "admin")
+        self.post(f"/proposals/{pid}/summary", "admin",
+                  {"body": "summary text", "idempotency_key": f"s{pid}", "through_comment_id": d["latest_comment_id"]})
+        _, conf = self.post(f"/proposals/{pid}/confirmation", "admin", {})
+        code, dec = self.post(f"/proposals/{pid}/decide", "admin",
+                              {"nonce": conf["nonce"], "outcome": "approved", "evidence_ref": "chat:9"})
+        assert code == 201, dec
+        return dec["decision_id"]
+
+    def test_guest_cannot_see_decision_material(self):
+        _, p = self.post("/proposals", "admin", {"title": "t", "body": "b", "idempotency_key": "p"})
+        pid = p["proposal_id"]
+        self.post(f"/proposals/{pid}/comments", "guest", {"body": "g", "idempotency_key": "g"})
+        self.decide(pid)
+        _, lst = self.get("/proposals", "guest")
+        self.assertNotIn("summary_comment_id", lst["proposals"][0])
+        _, d = self.get(f"/proposals/{pid}", "guest")
+        self.assertNotIn("decision", d)
+        self.assertNotIn("summary_comment_id", d["proposal"])
+        _, c = self.get(f"/proposals/{pid}/comments", "guest")
+        self.assertTrue(c["comments"])
+        self.assertTrue(all(x["kind"] in ("opened", "comment") for x in c["comments"]))
+        _, c_admin = self.get(f"/proposals/{pid}/comments", "admin")
+        hidden = [x for x in c_admin["comments"] if x["kind"] not in ("opened", "comment")]
+        self.assertTrue(hidden)
+        self.assertEqual(self.post(f"/proposals/{pid}/read", "guest",
+                                   {"through_comment_id": hidden[0]["id"]})[0], 400)
+        _, d_admin = self.get(f"/proposals/{pid}", "admin")
+        self.assertEqual(d_admin["decision"]["outcome"], "approved")
+
+    def test_has_discussion_is_read_only_and_own_actor(self):
+        self.assertEqual(self.get("/has_discussion")[0], 401)
+        self.assertEqual(self.get("/has_discussion", "worker")[1]["has_discussion"], False)
+        _, p = self.post("/proposals", "admin", {"title": "t", "body": "b", "idempotency_key": "p"})
+        self.assertEqual(self.get("/has_discussion", "worker"),
+                         (200, {"has_discussion": True, "unread_proposals": 1, "total_unread": 1}))
+        self.assertEqual(self.get("/has_discussion?for=worker", "worker")[0], 200)
+        self.assertEqual(self.get("/has_discussion?for=chair", "worker")[0], 403)
+        self.assertEqual(self.get("/has_discussion?for=worker&x=1", "worker")[0], 400)
+        # polling does not expire leases
+        _, t = self.post("/tasks", "admin", {"title": "job", "goal": "g"})
+        self.post("/claim", "worker", {})
+        with self.s.db() as conn:
+            conn.execute("UPDATE tasks SET lease_until=1 WHERE id=?", (t["task_id"],))
+        self.get("/has_discussion", "worker")
+        with self.s.db() as conn:
+            st = conn.execute("SELECT status FROM tasks WHERE id=?", (t["task_id"],)).fetchone()[0]
+        self.assertEqual(st, "claimed")
+
+    def test_requeue_blocked_task(self):
+        _, t = self.post("/tasks", "admin", {"title": "job", "goal": "g"})
+        tid = t["task_id"]
+        self.assertEqual(self.post(f"/tasks/{tid}/requeue", "admin", {"reason": "retry"})[0], 409)
+        _, c = self.post("/claim", "worker", {})
+        self.post("/report", "worker", {"task_handle": c["task_handle"], "idempotency_key": "b",
+                                        "status": "blocked", "summary": "stuck"})
+        self.assertEqual(self.post(f"/tasks/{tid}/requeue", "worker", {"reason": "retry"})[0], 403)
+        self.assertEqual(self.post(f"/tasks/{tid}/requeue", "admin", {"reason": " "})[0], 400)
+        self.assertEqual(self.post(f"/tasks/{tid}/requeue", "admin", {"reason": "retry", "role": "admin"})[0], 400)
+        self.assertEqual(self.post(f"/tasks/{tid}/requeue", "admin", {"reason": "retry"}),
+                         (200, {"task_id": tid, "status": "queued"}))
+        _, c2 = self.post("/claim", "worker", {})
+        self.assertEqual(c2["task"]["id"], tid)
+
+    def test_decision_linked_task(self):
+        _, p = self.post("/proposals", "worker", {"title": "t", "body": "b", "idempotency_key": "p"})
+        pid = p["proposal_id"]
+        body = {"title": "do it", "goal": "g", "proposal_id": pid}
+        self.assertEqual(self.post("/tasks", "admin", body)[0], 409)
+        did = self.decide(pid)
+        self.assertEqual(self.post("/tasks", "worker", dict(body, kind="practice"))[0], 403)
+        code, t = self.post("/tasks", "admin", body)
+        self.assertEqual((code, t["decision_id"]), (201, did))
+        _, detail = self.get(f"/tasks/{t['task_id']}", "worker")
+        self.assertEqual(detail["task"]["decision_id"], did)
+        self.assertEqual(detail["decision"]["id"], did)
+        self.assertNotIn("evidence_ref", detail["decision"])
+        _, ledger = self.get("/decisions", "worker")
+        self.assertEqual([x["id"] for x in ledger["decisions"][0]["tasks"]], [t["task_id"]])
+        _, ledger_admin = self.get("/decisions", "admin")
+        self.assertIn("tasks", ledger_admin["decisions"][0])
+        self.assertEqual(self.post("/tasks", "admin", {"title": "x", "decision_id": did})[0], 400)
+
+    def test_non_ascii_or_list_body_rejected(self):
+        self.assertEqual(self.get("/proposals", token="\u00e9")[0], 401)
+        self.assertEqual(self.post("/claim", "worker", raw=b"[1]")[0], 400)
+        self.assertEqual(self.post("/claim", "worker", {"role": "admin"})[0], 400)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ to the user in chat; the user approves/rejects there, and admin
 registers the decision here with a chat-message reference as evidence.
 No discussion wake-up.
  Binds 127.0.0.1 by default (configurable). SQLite ledger, append-only audit."""
-import re, hashlib, hmac, json, os, secrets, sqlite3, threading, time, argparse, importlib
+import re, hashlib, hmac, json, os, secrets, sqlite3, sys, threading, time, argparse, importlib
+from contextlib import closing
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -345,8 +347,11 @@ def content_hash(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True,
                                      ensure_ascii=False).encode()).hexdigest()
 
-def proposal_view(r):
+def proposal_view(r, guest=False):
     keys = set(r.keys())
+    if guest:
+        return {k: r[k] for k in ("id", "author_id", "title", "body", "status",
+                                   "privacy", "created_at", "updated_at")}
     return {k: (r[k] if k in keys else None)
             for k in ("id", "author_id", "title", "body", "status",
                       "privacy", "summary_comment_id", "summary_through_id",
@@ -386,6 +391,17 @@ def decision_view(r, admin=False):
         out["evidence_ref"] = r["evidence_ref"]
         out["summary_hash"] = r["summary_hash"]
     return out
+
+def linked_decision(c, row, role):
+    if row is None:
+        return None
+    result = decision_view(row, role == "admin")
+    if role in CLOUD_ROLES:
+        tasks = c.execute("SELECT id,kind,status,updated_at FROM tasks"
+                          " WHERE decision_id=? AND privacy='public' ORDER BY id",
+                          (row["id"],))
+        result["tasks"] = [dict(t) for t in tasks]
+    return result
 
 def latest_substantive(c, pid):
     """Latest discussion-bearing event (opened/comment/summary); status
@@ -428,7 +444,7 @@ def task_view(r):
     return {k: (r[k] if k in keys else None)
             for k in ("id","kind","title","goal","materials","acceptance","deadline",
                       "privacy","quota_policy","status","claimed_by","created_by",
-                      "lease_until","created_at","updated_at")}
+                      "lease_until","created_at","updated_at","decision_id")}
 
 def json_maybe(v):
     try:
@@ -436,13 +452,63 @@ def json_maybe(v):
     except Exception:
         return v
 
+# Summary text, status reasons and decision notices belong to the same
+# restricted stream. Apply visibility before pagination and cursor arithmetic.
+def visible_comments(ident):
+    return " AND kind IN ('opened','comment')" if ident.get("guest") else ""
+
+def discussion_counts(c, ident, inbox=False):
+    actor = ident["actor_id"]
+    projection = "p.id proposal_id, p.title, p.status, p.updated_at last_activity," if inbox else ""
+    groups = ("SELECT " + projection + " COUNT(cm.id) unread FROM proposals p"
+              " LEFT JOIN read_cursors rc ON rc.proposal_id=p.id AND rc.actor_id=?"
+              " JOIN comments cm ON cm.proposal_id=p.id"
+              " AND cm.id > COALESCE(rc.last_read_comment_id,0)"
+              " AND cm.author_id != ?" + visible_comments(ident) +
+              " GROUP BY p.id")
+    if inbox:
+        return [dict(r) for r in c.execute(groups + " ORDER BY p.id", (actor, actor))]
+    n, total = c.execute("SELECT COUNT(*), COALESCE(SUM(unread),0) FROM (" +
+                         groups + ")", (actor, actor)).fetchone()
+    return {"has_discussion": bool(n), "unread_proposals": n, "total_unread": total}
+
+# Never interpolate untrusted path segments (including unknown routes) in logs.
+STATIC_PATHS = frozenset(("/has_work", "/pending_review", "/has_discussion",
+    "/my_questions", "/tasks", "/decisions", "/proposals", "/resident-unread",
+    "/resident-messages", "/inbox", "/ask", "/claim", "/report", "/verdict"))
+DETAIL_PATH = re.compile(r"/(?:tasks/[0-9]+(?:/requeue)?|proposals/[0-9]+"
+                         r"(?:/(?:comments|transition|summary|confirmation|decide|read))?)")
+
+def access_path(target):
+    path = target.partition("?")[0]
+    if path in STATIC_PATHS:
+        return path
+    if DETAIL_PATH.fullmatch(path):
+        return re.sub("[0-9]+", "<id>", path)
+    return "/<unknown>"
+
 def resident_unread(actor):
     return RESIDENT_STORE.unread(actor)
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
+        # BaseHTTPRequestHandler's default includes the raw request line.
         pass
+
+    def log_request(self, code="-", size="-"):
+        try:
+            ident = self.identity() if hasattr(self, "headers") else None
+        except (OSError, ValueError):
+            ident = None
+        role = ident["role"] if ident else "anonymous"
+        if role not in RESIDENTS and role != "anonymous":
+            role = "practice"
+        entry = dict(time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     role=role, path=access_path(getattr(self, "path", "")),
+                     status=int(code))
+        sys.stderr.write(json.dumps(entry) + "\n")
+        sys.stderr.flush()
 
     def send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -464,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.startswith("Bearer "):
             return None
         tok = auth[7:].strip()
-        if not tok:
+        if not tok or not tok.isascii():
             return None
         # Host-issued session seats have a separate authority and a fixed role.
         if tok.startswith("rt1."):
@@ -569,6 +635,18 @@ class Handler(BaseHTTPRequestHandler):
         self.__dict__.pop("_request_identity", None)
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
+        if path == "/has_discussion":
+            ident = self.require_seat()
+            if not ident: return
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if parsed.query and (set(params) != {"for"} or len(params["for"]) != 1):
+                return self.send_json(400, {"error": "invalid query"})
+            if params and params["for"][0] != ident["actor_id"]:
+                return self.send_json(403, {"error": "own actor only"})
+            # Bypass db() and expire(): polling must never mutate any ledger.
+            uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as c:
+                return self.send_json(200, discussion_counts(c, ident))
         if path == "/resident-unread":
             actor = self.resident_actor()
             if not actor: return
@@ -655,7 +733,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "no such task"})
                 reps = c.execute("SELECT * FROM reports WHERE task_id=? ORDER BY id", (tid,)).fetchall()
                 aud = c.execute("SELECT * FROM audit WHERE task_id=? ORDER BY id", (tid,)).fetchall()
-                self.send_json(200, {"task": task_view(r),
+                decision = None
+                if r["decision_id"] is not None:
+                    d = c.execute("SELECT * FROM decisions WHERE id=?",
+                                  (r["decision_id"],)).fetchone()
+                    if d:
+                        decision = decision_view(d, self.role() == "admin")
+                self.send_json(200, {"task": task_view(r), "decision": decision,
                                      "reports": [dict(x) for x in reps],
                                      "audit": [dict(x) for x in aud]})
             elif path == "/decisions":
@@ -664,9 +748,8 @@ class Handler(BaseHTTPRequestHandler):
                 if ident.get("guest"):
                     return self.send_json(403, {"error": "guest seat has no decision ledger access"})
                 rows = c.execute("SELECT * FROM decisions ORDER BY id").fetchall()
-                admin = ident["role"] == "admin"
                 self.send_json(200, {"decisions":
-                    [decision_view(r, admin) for r in rows]})
+                    [linked_decision(c, r, ident["role"]) for r in rows]})
             elif path == "/proposals":
                 ident = self.require_seat()
                 if ident is None: return
@@ -682,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM proposals WHERE (? IS NULL OR status=?)"
                     " ORDER BY id LIMIT ? OFFSET ?",
                     (status, status, limit, offset)).fetchall()
-                self.send_json(200, {"proposals": [proposal_view(r) for r in rows]})
+                self.send_json(200, {"proposals": [proposal_view(r, ident.get("guest")) for r in rows]})
             elif path == "/resident-messages":
                 actor = self.resident_actor()
                 if not actor: return
@@ -699,18 +782,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/inbox":
                 ident = self.require_seat()
                 if ident is None: return
-                rows = c.execute(
-                    "SELECT p.id proposal_id, p.title, p.status,"
-                    " p.updated_at last_activity,"
-                    " COUNT(cm.id) unread FROM proposals p"
-                    " LEFT JOIN read_cursors rc ON rc.proposal_id=p.id"
-                    "   AND rc.actor_id=?"
-                    " JOIN comments cm ON cm.proposal_id=p.id"
-                    "   AND cm.id > COALESCE(rc.last_read_comment_id,0)"
-                    "   AND cm.author_id != ?"
-                    " GROUP BY p.id ORDER BY p.id",
-                    (ident["actor_id"], ident["actor_id"])).fetchall()
-                items = [dict(r) for r in rows]
+                items = discussion_counts(c, ident, inbox=True)
                 self.send_json(200, {"items": items[:50],
                                      "unread_proposals": len(items),
                                      "total_unread": sum(i["unread"] for i in items)})
@@ -731,28 +803,24 @@ class Handler(BaseHTTPRequestHandler):
                         " WHERE actor_id=? AND proposal_id=?",
                         (ident["actor_id"], pid)).fetchone()
                     last = cur["last_read_comment_id"] if cur else 0
-                    unread = c.execute(
-                        "SELECT COUNT(*) n FROM comments WHERE proposal_id=?"
-                        " AND id>? AND author_id!=?",
-                        (pid, last, ident["actor_id"])).fetchone()["n"]
-                    first_unread = c.execute(
-                        "SELECT MIN(id) m FROM comments WHERE proposal_id=?"
-                        " AND id>? AND author_id!=?",
-                        (pid, last, ident["actor_id"])).fetchone()["m"]
+                    visible = visible_comments(ident)
+                    unread, first_unread = c.execute(
+                        "SELECT COUNT(*), MIN(id) FROM comments WHERE proposal_id=?"
+                        " AND id>? AND author_id!=?" + visible,
+                        (pid, last, ident["actor_id"])).fetchone()
                     latest = c.execute(
-                        "SELECT MAX(id) m FROM comments WHERE proposal_id=?",
-                        (pid,)).fetchone()["m"]
-                    dec = c.execute("SELECT * FROM decisions"
-                                    " WHERE proposal_id=? ORDER BY id DESC"
-                                    " LIMIT 1", (pid,)).fetchone()
-                    self.send_json(200, {"proposal": proposal_view(p),
-                                         "unread": unread,
-                                         "first_unread_comment_id": first_unread,
-                                         "latest_comment_id": latest or 0,
-                                         "last_read_comment_id": last,
-                                         "decision": decision_view(
-                                             dec, ident["role"] == "admin")
-                                             if dec else None})
+                        "SELECT MAX(id) FROM comments WHERE proposal_id=?" + visible,
+                        (pid,)).fetchone()[0]
+                    guest = ident.get("guest")
+                    result = dict(proposal=proposal_view(p, guest), unread=unread,
+                                  first_unread_comment_id=first_unread,
+                                  latest_comment_id=latest or 0,
+                                  last_read_comment_id=last)
+                    if not guest:
+                        dec = c.execute("SELECT * FROM decisions WHERE proposal_id=?"
+                                        " ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
+                        result["decision"] = linked_decision(c, dec, ident["role"])
+                    self.send_json(200, result)
                 elif len(parts) == 4 and parts[3] == "comments":
                     try:
                         after = int((qs.get("after_id") or [0])[0])
@@ -760,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         return self.send_json(400, {"error": "bad after_id/limit"})
                     rows = c.execute(
-                        "SELECT * FROM comments WHERE proposal_id=? AND id>?"
+                        "SELECT * FROM comments WHERE proposal_id=? AND id>?" + visible_comments(ident) +
                         " ORDER BY id LIMIT ?", (pid, after, limit + 1)).fetchall()
                     has_more = len(rows) > limit
                     rows = rows[:limit]
@@ -775,8 +843,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.__dict__.pop("_request_identity", None)
         data = self.body()
-        if data is None:
+        if not isinstance(data, dict):
             return self.send_json(400, {"error": "bad json"})
+        if self.path in ("/ask", "/claim", "/report", "/verdict") and any(
+                k in data for k in ("actor_id", "role", "author", "author_id",
+                                    "residentId", "sessionId", "seat", "created_by",
+                                    "claimed_by", "decision_id", "proposal_id")):
+            return self.send_json(400, {"error": "identity and binding fields not accepted"})
+        requeue = re.fullmatch(r"/tasks/([0-9]{1,19})/requeue", self.path)
+        if requeue:
+            if not self.require("admin"): return
+            tid = int(requeue[1])
+            reason = data.get("reason")
+            if (not 0 < tid < 2**63 or set(data) != {"reason"} or
+                    not isinstance(reason, str) or not reason.strip() or len(reason) > 1000):
+                return self.send_json(400, {"error": "need valid task and reason (1-1000)"})
+            with LOCK, db() as c:
+                row = c.execute("SELECT status FROM tasks WHERE id=? AND privacy='public'",
+                                (tid,)).fetchone()
+                if not row:
+                    return self.send_json(404, {"error": "no such task"})
+                old = row["status"]
+                if old not in ("frozen", "blocked"):
+                    return self.send_json(409, {"error": "task must be frozen or blocked"})
+                changed = c.execute(
+                    "UPDATE tasks SET status='queued',handle=NULL,lease_until=NULL,"
+                    " claimed_at=NULL,claimed_by=NULL,has_progress=0,updated_at=?"
+                    " WHERE id=? AND status=? AND privacy='public'", (now(), tid, old))
+                if changed.rowcount != 1:
+                    return self.send_json(409, {"error": "task changed"})
+                audit(c, "admin", "requeue", tid, f"{old}->queued: {reason.strip()}",
+                      actor_id=self.identity()["actor_id"])
+                c.commit()
+            return self.send_json(200, {"task_id": tid, "status": "queued"})
         with LOCK, db() as c:
             expire(c)
             if self.path == "/tasks":
@@ -786,8 +885,7 @@ class Handler(BaseHTTPRequestHandler):
                 # field is rejected outright, never honored
                 bad = [k for k in FORBIDDEN_FIELDS
                        if k != "kind" and k in data]
-                if "created_by" in data:
-                    bad.append("created_by")
+                bad.extend(k for k in ("created_by", "claimed_by") if k in data)
                 if bad:
                     return self.send_json(400, {"error":
                         f"fields not accepted: {','.join(bad)}"})
@@ -812,6 +910,25 @@ class Handler(BaseHTTPRequestHandler):
                     # public-only, anything else is refused at creation
                     return self.send_json(400, {"error":
                         "practice/question must be public"})
+                pid = did = None
+                if "proposal_id" in data:
+                    if role != "admin":
+                        return self.send_json(403, {"error": "admin required for decision tasks"})
+                    pid = data["proposal_id"]
+                    if (type(pid) is not int or not 0 < pid < 2**63 or privacy != "public"
+                            or not all(isinstance(data.get(k), str) and data[k].strip()
+                                       for k in ("title", "goal"))):
+                        return self.send_json(400, {"error": "need public task, title, goal and proposal_id"})
+                    row = c.execute(
+                        "SELECT p.status,d.id,d.outcome FROM proposals p"
+                        " LEFT JOIN decisions d ON d.proposal_id=p.id"
+                        " AND d.summary_comment_id=p.summary_comment_id"
+                        " WHERE p.id=? ORDER BY d.id DESC LIMIT 1", (pid,)).fetchone()
+                    if not row:
+                        return self.send_json(404, {"error": "no such proposal"})
+                    if row["status"] != "decided" or row["outcome"] != "approved":
+                        return self.send_json(409, {"error": "approved decision required"})
+                    did = row["id"]
                 idem_key = data.get("idempotency_key")
                 stored_key = f"{role}:{idem_key}" if idem_key else None
                 if stored_key:
@@ -819,7 +936,8 @@ class Handler(BaseHTTPRequestHandler):
                                      " idempotency_key=?",
                                      (stored_key,)).fetchone()
                     if prev:
-                        same = (prev["title"] == data.get("title")
+                        same = (prev["decision_id"] == did
+                                and prev["title"] == data.get("title")
                                 and prev["goal"] == data.get("goal")
                                 and prev["kind"] == kind
                                 and prev["privacy"] == privacy)
@@ -827,22 +945,24 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json(409, {"error":
                                 "idempotency key reused with different content"})
                         return self.send_json(200, {"task_id": prev["id"],
-                            "status": prev["status"], "kind": prev["kind"],
+                            "status": prev["status"], "kind": prev["kind"], "decision_id": did,
                             "duplicate": True})
                 cur = c.execute(
-                    "INSERT INTO tasks(title,goal,materials,acceptance,deadline,privacy,quota_policy,status,kind,created_by,created_at,updated_at,idempotency_key)"
-                    " VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
+                    "INSERT INTO tasks(title,goal,materials,acceptance,deadline,privacy,quota_policy,status,kind,created_by,created_at,updated_at,idempotency_key,decision_id)"
+                    " VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)",
                     (data.get("title"), data.get("goal"), data.get("materials"),
                      data.get("acceptance"), data.get("deadline"), privacy,
                      data.get("quota_policy"), kind, role, now(), now(),
-                     stored_key))
+                     stored_key, did))
                 tid = cur.lastrowid
                 ident = self.identity()
                 audit(c, role, "create", tid,
-                      f"kind={kind} privacy={privacy} title={data.get('title')}",
+                      f"kind={kind} privacy={privacy} title={data.get('title')}"
+                      + (f" decision_id={did}" if did else ""), proposal_id=pid,
                       actor_id=ident["actor_id"] if ident else None)
                 c.commit()
-                self.send_json(201, {"task_id": tid, "status": "queued", "kind": kind})
+                self.send_json(201, {"task_id": tid, "status": "queued", "kind": kind,
+                                     "decision_id": did})
 
             elif self.path == "/ask":
                 role = self.practice_role()
@@ -1080,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(400, {"error": "body <=4000"})
                     if reply_to is not None:
                         rt = c.execute("SELECT id FROM comments WHERE id=?"
-                                       " AND proposal_id=?",
+                                       " AND proposal_id=?" + visible_comments(ident),
                                        (reply_to, pid)).fetchone()
                         if not rt:
                             return self.send_json(400, {"error": "reply_to not in proposal"})
@@ -1412,11 +1532,13 @@ class Handler(BaseHTTPRequestHandler):
                                          "confirmation_method": "chat",
                                          "status_event_id": eid})
                 elif len(parts) == 4 and parts[3] == "read":
+                    if self.reject_forbidden(data): return
                     through = data.get("through_comment_id")
                     if not isinstance(through, int):
                         return self.send_json(400, {"error": "need through_comment_id"})
                     ok = c.execute("SELECT id FROM comments WHERE id=?"
-                                   " AND proposal_id=?", (through, pid)).fetchone()
+                                   " AND proposal_id=?" + visible_comments(ident),
+                                   (through, pid)).fetchone()
                     if not ok:
                         return self.send_json(400, {"error": "through_comment_id not in proposal"})
                     # cursor only ever moves forward

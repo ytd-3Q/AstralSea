@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>圆桌 · 协作总览</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#1e3635;font:16px/1.6 system-ui,sans-serif}
+main{width:min(1080px,92%);margin:auto;padding:3rem 0}
+header,.row,nav,form{display:flex;align-items:center;gap:14px}
+header,nav{justify-content:space-between}nav,form{flex-wrap:wrap}
+header{border-bottom:1px solid #cad6cd;padding-bottom:20px}
+h1,h2,p{margin:0}h1{font-size:clamp(26px,4vw,38px);letter-spacing:.05em}
+.brand{display:flex;gap:16px;align-items:center}svg{width:52px;flex:none}
+small,.meta,#message{color:#506665;font-size:14px}
+.tag{display:inline-block;color:#165b50;background:#deede6;padding:4px 12px;border-radius:20px;font-size:14px}
+#login{max-width:530px;margin:10vh auto}section{border:1px solid #dbe1db;background:white;border-radius:18px;padding:clamp(16px,3vw,30px)}
+h2{font-size:20px;letter-spacing:.04em}form{margin:20px 0 12px}
+input,button{border-radius:9px;border:1px solid #b0c3be;padding:11px 16px;font:inherit;max-width:100%}
+input{flex:1;min-width:150px}button{cursor:pointer;background:#165b50;border-color:#165b50;color:white}
+button:hover{background:#103f38}#leave{color:#165b50;background:transparent}
+#message{text-align:center;margin:12px auto;min-height:1em}
+nav{margin:20px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.row{margin-top:16px;padding-top:16px;border-top:1px solid #e4e9e5;justify-content:space-between}
+.row div,nav{overflow-wrap:anywhere}.row .tag{flex:none}strong{display:block}
+@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding-top:20px}svg{width:36px}header .tag{white-space:nowrap}}
+</style>
+<main>
+<header><div class="brand">
+<svg viewBox="0 0 60 60" fill="none" aria-hidden="true">
+<circle cx="30" cy="30" r="22" stroke="#165b50" stroke-width="2"/>
+<g fill="#165b50"><circle cx="30" cy="8" r="7"/><circle cx="11" cy="41" r="7"/><circle cx="49" cy="41" r="7"/></g>
+<circle cx="30" cy="30" r="9" fill="#dba45e"/></svg>
+<h1>圆桌总览</h1></div><span class="tag">只读</span></header>
+<section id="login">
+<h2>查看我的圆桌</h2>
+<form autocomplete="off"><input type="password" aria-label="席位凭据" placeholder="输入席位凭据" required autocomplete="off"><button>进入总览</button></form>
+<small>凭据仅保存在当前标签页的会话中。退出即可清除。</small>
+</section>
+<p role="status" id="message"></p>
+<div id="panel" hidden>
+<nav><div id="actor"></div><div><button id="reload">刷新</button> <button id="leave">退出</button></div></nav>
+<div class="grid"></div>
+</div>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const find = s => document.querySelector(s);
+const grid = find('.grid'), panel = find('#panel'), login = find('#login');
+const message = find('#message'), key = 'roundtable.auth';
+const labels = new Map(Object.entries({
+ admin:'管理员',worker:'执行席',student:'学习席',open:'讨论中',summarizing:'整理中',
+ awaiting_user:'等待确认',closed:'已关闭',decided:'已决',approved:'已批准',rejected:'已拒绝',
+ queued:'排队中',claimed:'已领取',reported:'待验收',accepted:'已验收',blocked:'受阻',
+ frozen:'已冻结',answered:'已答复',returned:'已退回',practice:'练习',work:'工作',question:'提问'
+}));
+const label = v => labels.get(v) || v;
+function add(parent,tag,text='',cls=''){
+ const node=document.createElement(tag);
+ node.className=cls;
+ node.textContent=text;
+ parent.append(node);
+ return node;
+}
+function group(title,items,describe){
+ const section=add(grid,'section');
+ add(section,'h2',title+' · '+items.length);
+ if(!items.length) add(section,'p','暂无记录','meta');
+ for(const item of items){
+  const [name,note,state]=describe(item);
+  const row=add(section,'div','','row'), content=add(row,'div');
+  add(content,'strong',name);
+  add(content,'div',note,'meta');
+  add(row,'span',label(state),'tag');
+ }
+}
+function render(data){
+ grid.replaceChildren();
+ find('#actor').textContent=data.actor_id+'  ·  '+data.unread.unread_proposals+' 个议题有未读，共 '+data.unread.total_unread+' 条';
+ group('议题',data.proposals,p=>[p.title,'#'+p.id+' · '+p.author_id+' · '+p.unread+' 条未读',p.status]);
+ group('席位',data.seats,s=>[s.actor_id,s.role,s.guest?'客座':s.role]);
+ if(data.tasks) group('任务',data.tasks,t=>[t.title,'#'+t.id+' · '+label(t.kind),t.status]);
+ if(data.decisions) group('决策',data.decisions,d=>['议题 #'+d.proposal_id,'决策 #'+d.id+' · '+d.confirmed_by,d.outcome]);
+ login.hidden=true;
+ panel.hidden=false;
+}
+let version=0;
+function leave(){
+ version++;
+ sessionStorage.removeItem(key);
+ grid.replaceChildren();
+ find('#actor').textContent='';
+ panel.hidden=true;
+ login.hidden=false;
+ message.textContent='';
+ find('input').value='';
+}
+async function load(token){
+ const id=++version;
+ message.textContent='读取中…';
+ try{
+  const response=await fetch('/overview',{headers:{Authorization:'Bearer '+token},cache:'no-store',redirect:'error'});
+  if(id!==version) return;
+  if(!response.ok){
+   leave();
+   message.textContent=response.status===401?'凭据无效或已到期。':'无法读取总览，请检查席位权限。';
+   return;
+  }
+  const data=await response.json();
+  if(id!==version) return;
+  sessionStorage.setItem(key,token);
+  render(data);
+  message.textContent='更新于 '+new Date().toLocaleTimeString('zh-CN');
+ }catch{
+  if(id===version) message.textContent='读取失败，请检查连接和浏览器会话设置。';
+ }
+}
+find('form').onsubmit=e=>{
+ e.preventDefault();
+ const input=find('input'), token=input.value.trim();
+ input.value='';
+ if(token) load(token);
+};
+find('#leave').onclick=leave;
+find('#reload').onclick=()=>load(sessionStorage.getItem(key));
+if(sessionStorage.getItem(key)) load(sessionStorage.getItem(key));
+</script>
+</html>

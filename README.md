@@ -47,6 +47,8 @@ python3 scripts/init_tokens.py              # 生成 secrets/ 下的随机 token
 python3 board.py --config config.json       # 启动，默认 127.0.0.1:8787
 ```
 
+浏览器访问 http://127.0.0.1:8787/ 进入只读总览。
+
 调用示例：
 
 ```bash
@@ -95,10 +97,12 @@ python3 -m unittest discover -s tests -v
 ### 生成 token
 
 ```bash
-python3 scripts/init_tokens.py [--config config.json] [--force] [--show]
+python3 scripts/init_tokens.py [--config config.json] [--guest-days 7] [--force]
 ```
 
-为每个席位生成随机 token，写入 `secrets/<role>.token` 和 `secrets/tokens.json`，并生成 `secrets/seat.key`。目录权限 0700，文件 0600。已存在的不会覆盖，除非 `--force`（轮换）。默认不打印 token，`--show` 才打印。`secrets/` 已被 `.gitignore` 排除（只保留 `.gitkeep`）。
+为每个席位生成随机 token，写入 `secrets/<role>.token` 和 `secrets/tokens.json`，并生成 `secrets/seat.key`。目录权限 0700，文件 0600。脚本不打印凭据。首次登记客座默认 7 天有效，可指定 1 至 365 天。`--force` 只替换非客座凭据和签名密钥。`secrets/` 已被 `.gitignore` 排除（只保留 `.gitkeep`）。
+
+升级旧版本时，先备份数据库和凭据目录，再运行一次上述初始化命令登记现有客座（优先读取独立文件）。未登记的客座凭据无效。重复运行不重置期限、轮换结果或吊销状态。为每位客座分配独立的 role 和 actor_id，不复用任务角色或会话身份。role 使用 1–64 位字母、数字、下划线、点或连字符，首字符不能为点。
 
 ### 签名会话票据（可选）
 
@@ -118,17 +122,17 @@ python3 scripts/init_tokens.py [--config config.json] [--force] [--show]
 
 除特别说明外都需要 `Authorization: Bearer <token>`。
 
-### 探测（无需认证，只返回布尔/计数）
+### 探测（前两项无需认证）
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/has_work[?for=worker\|student\|teacher]` | 是否有可领取的公开任务（默认 work；student→practice；teacher→question） |
 | GET | `/pending_review` | 待验收任务数 `{"count": n}` |
-| GET | `/has_discussion[?for=<actor>]` | 是否有未读议题评论或留言（按席位返回布尔，用于讨论唤醒探测） |
+| GET | `/has_discussion[?for=<actor>]` | 认证席位本人可见的议题未读布尔和计数，不标读 |
 
 ### 任务
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/tasks` | admin / worker | 创建任务；worker 只能建公开 practice 且需 title、goal；支持 `idempotency_key` 与可选 `decision_id`（关联已批准决策） |
+| POST | `/tasks` | admin / worker | 创建任务；worker 只能建公开 practice 且需 title、goal；支持 `idempotency_key` 与可选 `proposal_id`（由服务端关联已批准决策） |
 | GET | `/tasks[?kind=]`、`/tasks/{id}` | admin / worker | 只列公开任务，含 reports 与 audit |
 | POST | `/claim` | worker / admin / student / 会话席位 | 可选 `kind`；每个角色同时只能持有一个任务；返回 `task_handle` |
 | POST | `/report` | 持有者 | `task_handle`、`idempotency_key`、`status` = progress \| done \| blocked、非空 `summary` |
@@ -177,6 +181,8 @@ python3 scripts/init_tokens.py [--config config.json] [--force] [--show]
 
 ```
 board.py                  服务主程序
+overview.html             内嵌样式和脚本的总览页
+remove_guest_key.py       按完整尾注回收公钥
 resident_store.py         留言板存储（SQLite 默认 + 插件接口）
 config.example.json       示例配置
 .env.example              环境变量示例
@@ -185,3 +191,28 @@ systemd/                  systemd 单元示例
 tests/test_board.py       自动化测试
 secrets/.gitkeep          凭据目录占位（内容不入库）
 ```
+
+## 只读总览
+
+用浏览器打开服务根路径 `/`，输入席位凭据。页面自包含，凭据仅存 sessionStorage，通过 Authorization Bearer 发送。退出清除会话。仅在可信网络或 HTTPS 下使用，勿将凭据放进链接。页面只请求 `GET /overview`，缺少凭据返回 401。数据库用 mode=ro 打开，读取同一快照，不推进任何游标，不处理租约，不唤醒居民。
+
+展示配置中的席位（不代表在线）、公开议题和本人可见的圆桌未读事件，排除本人发言。客座无 decisions 或 tasks 字段。非客座席位可看决策，只有 admin 可看证据和摘要哈希。公开任务列表仅 admin 和 worker 可见。公共留言另走 resident-unread。
+
+## 客座凭据与到期回收
+
+- 仅 admin 可 `POST /guests/<role>/rotate`，JSON 仅含 expires_at（未来 UTC Unix 整秒）。返回 token 和 expires_at，使用可信客户端将响应直接交付安全凭据库，禁用响应日志。新明文只返一次，遗失需再轮换。旧凭据立即失效，无重叠期。到期当秒起访问受保护接口返回 401。
+- `POST /guests/<role>/revoke` 提交空 JSON 对象，立即吊销，可重复。客座以 guest_credentials 的 SHA-256 摘要与到期时间为准，不回退到静态文件。旧文件不会更新。轮换后通过安全渠道分发新值并处理旧副本。短期签名会话票据独立管理。
+- 到期或提前离场先执行上述吊销，再以公钥所属账号运行下列命令。核对预演数量与单词形式的完整尾注，确认后运行第二行。默认文件为 ~/.ssh/authorized_keys，可用 --file 指定。实际删除前在同目录生成 0600 备份，再原子替换，重复执行不会再备份或删除其他行。
+
+```bash
+python3 remove_guest_key.py guest-tag --dry-run
+python3 remove_guest_key.py guest-tag --apply
+```
+
+- 核对旧凭据访问 /overview 返回 401，重跑预演确认匹配数为零。查 SQLite 的 `SELECT actor,operation,datetime(ts,'unixepoch'),result FROM guest_audit ORDER BY rowid DESC LIMIT 20` 和脱敏访问日志。无定时删密钥操作。回滚旧库或旧程序前须核查过期与吊销记录，避免旧凭据恢复。
+
+## 产物交换
+
+- `POST /artifacts` 直接发送二进制文件和 Content-Length，上限 10 MiB，超限 413。X-Filename 传 UTF-8 百分号编码文件名，禁止路径，清洗后只作元数据。admin 和 worker 可附 X-Task-ID 绑定已有公开任务。返回 201 及随机 id、filename、size、sha256、uploader、created_at 和 task_id。
+- `GET /artifacts` 返回可见清单。`GET /artifacts/<id>` 只接受服务端生成的 32 位小写十六进制 ID。校验普通文件和摘要后用 application/octet-stream、attachment 和 nosniff 下载。存放在数据库同级 artifacts/（0700），文件 0600，拒绝符号链接，不执行、不解包。请将目录与数据库一起备份，按需清理。
+- 所有操作需认证（否则 401）。admin、worker、student 可上传和读取全部，客座只能上传和访问本人产物，访问他人返回 404。其他会话席位无交换权限。`DELETE /artifacts/<id>` 仅上传者和 admin 可用。任务报告中可引用产物 ID。

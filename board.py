@@ -16,7 +16,9 @@ import re, hashlib, hmac, json, os, secrets, sqlite3, sys, threading, time, argp
 from contextlib import closing
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote, unquote
+from contextlib import contextmanager
+import stat
 
 from resident_store import make_resident_store
 
@@ -56,6 +58,13 @@ def load_config(path=None):
     if not isinstance(seats, list) or not seats:
         raise SystemExit("config: 'seats' must be a non-empty list")
     roles = [s["role"] for s in seats]
+    for seat in seats:
+        role = seat["role"]
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}", role):
+            raise SystemExit("config: invalid role")
+        if seat.get("guest") and (role in ("admin", "worker", "student")
+                                  or role.startswith("practice-")):
+            raise SystemExit("config: guest requires a dedicated role")
     if len(set(roles)) != len(roles):
         raise SystemExit("config: duplicate seat role")
     actors = [s.get("actor_id", s["role"]) for s in seats]
@@ -151,6 +160,8 @@ def load_tokens():
     except (OSError, ValueError):
         pass
     for role, res in RESIDENTS.items():
+        if res["guest"]:
+            continue
         try:
             with open(os.path.join(TOKEN_DIR, res["token_file"]), encoding="utf-8") as f:
                 val = f.read().strip()
@@ -174,6 +185,14 @@ def db():
 def init_db():
     with db() as c:
         c.executescript("""
+        CREATE TABLE IF NOT EXISTS guest_credentials(
+          role TEXT PRIMARY KEY, digest TEXT, expires_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS guest_audit(
+          actor TEXT NOT NULL, operation TEXT NOT NULL, ts INTEGER NOT NULL, result TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS artifacts(
+          id TEXT PRIMARY KEY, filename TEXT NOT NULL, size INTEGER NOT NULL,
+          sha256 TEXT NOT NULL, uploader TEXT NOT NULL, created_at INTEGER NOT NULL,
+          task_id INTEGER REFERENCES tasks(id));
         CREATE TABLE IF NOT EXISTS tasks(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           title TEXT, goal TEXT, materials TEXT, acceptance TEXT,
@@ -472,8 +491,91 @@ def discussion_counts(c, ident, inbox=False):
                          groups + ")", (actor, actor)).fetchone()
     return {"has_discussion": bool(n), "unread_proposals": n, "total_unread": total}
 
+# Keep credentials out of the public ledger projections. A missing row, NULL
+# verifier or expired timestamp always denies access, including after restart.
+def enroll_guest(role, token, expires_at, actor="operator"):
+    if not RESIDENTS[role].get("guest") or not token or expires_at <= now():
+        raise ValueError("invalid enrollment")
+    with closing(db()) as c, c:
+        inserted = c.execute(
+            "INSERT OR IGNORE INTO guest_credentials(role,digest,expires_at) VALUES(?,?,?)",
+            (role, hashlib.sha256(token.encode()).hexdigest(), expires_at)).rowcount
+        if inserted:
+            c.execute("INSERT INTO guest_audit VALUES(?,?,?,?)",
+                      (actor, "enroll", now(), "ok"))
+        return bool(inserted)
+
+
+def readonly():
+    uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+    c = sqlite3.connect(uri, uri=True)
+    c.row_factory = sqlite3.Row
+    c.execute("BEGIN")
+    return c
+
+
+def guest_role(token):
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with closing(readonly()) as c:
+        for row in c.execute("SELECT * FROM guest_credentials WHERE digest IS NOT NULL"):
+            if (RESIDENTS.get(row["role"], {}).get("guest") and
+                    hmac.compare_digest(digest, row["digest"]) and now() < row["expires_at"]):
+                return row["role"]
+    return None
+
+
+def overview(c, ident):
+    counts = discussion_counts(c, ident, inbox=True)
+    unread = {r["proposal_id"]: r["unread"] for r in counts}
+    seats = [dict(role=k, actor_id=v["actor_id"], guest=bool(v.get("guest")))
+             for k, v in RESIDENTS.items() if v["seat"]]
+    proposals = [dict(r, unread=unread.get(r["id"], 0)) for r in c.execute(
+        "SELECT id,title,author_id,status,updated_at FROM proposals"
+        " WHERE privacy='public' ORDER BY updated_at DESC,id DESC")]
+    result = dict(actor_id=ident["actor_id"], seats=seats, proposals=proposals,
+                  unread=dict(unread_proposals=len(unread), total_unread=sum(unread.values())))
+    if not ident.get("guest"):
+        result["decisions"] = [decision_view(r, ident["role"] == "admin")
+                               for r in c.execute("SELECT * FROM decisions ORDER BY id DESC")]
+        if ident["role"] in CLOUD_ROLES:
+            result["tasks"] = [dict(r) for r in c.execute(
+                "SELECT id,title,kind,status,decision_id FROM tasks"
+                " WHERE privacy='public' ORDER BY id DESC")]
+    return result
+
+
+MAX_ARTIFACT = 10 * 1024 * 1024
+ARTIFACT_ID = re.compile(r"/artifacts/([a-f0-9]{32})")
+GUEST_ACTION = re.compile(r"/guests/([A-Za-z0-9_.-]{1,64})/(rotate|revoke)")
+
+
+@contextmanager
+def artifact_dir():
+    root = Path(DB_PATH).parent / "artifacts"
+    root.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("unsafe artifact directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def artifact_name(value):
+    name = unquote(value).strip()
+    if not name or "/" in name or "\\" in name or ".." in name or ":" in name:
+        return None
+    return re.sub(r"[^\w .-]", "_", name).strip(" .")[:150] or None
+
+
+def artifact_reader(ident):
+    return not ident.get("guest") and ident["role"] in ("admin", "worker", "student")
+
+
 # Never interpolate untrusted path segments (including unknown routes) in logs.
-STATIC_PATHS = frozenset(("/has_work", "/pending_review", "/has_discussion",
+STATIC_PATHS = frozenset(("/", "/overview", "/artifacts", "/has_work", "/pending_review", "/has_discussion",
     "/my_questions", "/tasks", "/decisions", "/proposals", "/resident-unread",
     "/resident-messages", "/inbox", "/ask", "/claim", "/report", "/verdict"))
 DETAIL_PATH = re.compile(r"/(?:tasks/[0-9]+(?:/requeue)?|proposals/[0-9]+"
@@ -481,6 +583,11 @@ DETAIL_PATH = re.compile(r"/(?:tasks/[0-9]+(?:/requeue)?|proposals/[0-9]+"
 
 def access_path(target):
     path = target.partition("?")[0]
+    if ARTIFACT_ID.fullmatch(path):
+        return "/artifacts/<id>"
+    action = GUEST_ACTION.fullmatch(path)
+    if action:
+        return "/guests/<role>/" + action[2]
     if path in STATIC_PATHS:
         return path
     if DETAIL_PATH.fullmatch(path):
@@ -514,6 +621,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -562,14 +671,16 @@ class Handler(BaseHTTPRequestHandler):
                     "seat": bool(d.get("seat", True)),
                     "guest": bool(d.get("guest", False))}
         tokens = load_tokens()
-        for role in SEAT_ROLES:
-            stored = tokens.get(role) or ""
+        for role, res in RESIDENTS.items():
+            if res.get("guest"):
+                continue
+            stored = tokens.get(role)
             if stored and hmac.compare_digest(tok, stored):
-                res = RESIDENTS.get(role, {})
-                return {"role": role,
-                        "actor_id": res.get("actor_id", role),
-                        "seat": bool(res.get("seat", False)),
-                        "guest": bool(res.get("guest", False))}
+                return dict(role=role, actor_id=res["actor_id"], seat=res["seat"], guest=False)
+        role = guest_role(tok)
+        if role:
+            res = RESIDENTS[role]
+            return dict(role=role, actor_id=res["actor_id"], seat=res["seat"], guest=True)
         return None
 
     def role(self):
@@ -631,10 +742,170 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return actor
 
+    def page(self):
+        html = Path(BASE, "overview.html").read_bytes()
+        nonce = secrets.token_hex(16)
+        html = html.replace(b"__NONCE__", nonce.encode())
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                         f"style-src 'nonce-{nonce}'; connect-src 'self'; "
+                         "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header("Content-Length", str(len(html)))
+        self.end_headers()
+        self.wfile.write(html)
+
+    def change_guest(self, role, action):
+        ident = self.identity()
+        if not ident:
+            return self.send_json(401, {"error": "unauthorized"})
+        if ident["role"] != "admin" or ident.get("guest"):
+            return self.send_json(403, {"error": "admin only"})
+        n = self.headers.get("Content-Length", "0")
+        data = self.body() if re.fullmatch("[0-9]{1,4}", n) else None
+        status, reply = 400, {"error": "invalid request"}
+        with closing(db()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            ts = now()
+            if not RESIDENTS.get(role, {}).get("guest"):
+                status, reply = 404, {"error": "unknown guest"}
+            elif action == "revoke" and data == {}:
+                c.execute("INSERT OR REPLACE INTO guest_credentials VALUES(?,NULL,?)",
+                          (role, ts))
+                status, reply = 200, {"revoked": True}
+            elif action == "rotate" and isinstance(data, dict) and set(data) == {"expires_at"}:
+                expiry = data["expires_at"]
+                if type(expiry) is int and ts < expiry < 2**63:
+                    token = secrets.token_urlsafe(32)
+                    c.execute("INSERT OR REPLACE INTO guest_credentials VALUES(?,?,?)",
+                              (role, hashlib.sha256(token.encode()).hexdigest(), expiry))
+                    status, reply = 200, dict(token=token, expires_at=expiry)
+            c.execute("INSERT INTO guest_audit VALUES(?,?,?,?)",
+                      (ident["actor_id"], action, ts, "ok" if status == 200 else "denied"))
+        return self.send_json(status, reply)
+
+    def artifacts(self, method):
+        ident = self.require_seat()
+        if not ident:
+            return
+        owner = ident["actor_id"]
+        all_files = artifact_reader(ident)
+        if not all_files and not ident.get("guest"):
+            return self.send_json(403, {"error": "artifact access denied"})
+        match = ARTIFACT_ID.fullmatch(self.path)
+        missing = {"error": "not found"}
+        if not match and self.path != "/artifacts":
+            return self.send_json(404, missing)
+        if method == "POST" and not match:
+            return self.upload(ident)
+        if method == "POST" or (method == "DELETE" and not match):
+            return self.send_json(405, {"error": "method not allowed"})
+        with closing(readonly()) as c:
+            if not match:
+                rows = c.execute("SELECT * FROM artifacts WHERE ? OR uploader=?"
+                                 " ORDER BY created_at DESC,id", (all_files, owner))
+                return self.send_json(200, {"artifacts": [dict(r) for r in rows]})
+            key = match[1]
+            row = c.execute("SELECT * FROM artifacts WHERE id=?", (key,)).fetchone()
+        if not row or (row["uploader"] != owner and not all_files):
+            return self.send_json(404, missing)
+        if method == "DELETE" and row["uploader"] != owner and ident["role"] != "admin":
+            return self.send_json(403, {"error": "owner or admin only"})
+        try:
+            with artifact_dir() as root:
+                fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+                with os.fdopen(fd, "rb") as src:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                            info.st_size != row["size"] or info.st_size > MAX_ARTIFACT):
+                        return self.send_json(404, missing)
+                    blob = src.read(MAX_ARTIFACT + 1)
+                if hashlib.sha256(blob).hexdigest() != row["sha256"]:
+                    return self.send_json(404, missing)
+                if method == "DELETE":
+                    with closing(db()) as c, c:
+                        c.execute("DELETE FROM artifacts WHERE id=?", (key,))
+                        os.unlink(key, dir_fd=root)
+                    return self.send_json(200, {"deleted": True})
+        except OSError:
+            return self.send_json(404, missing)
+        self.send_response(200)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" +
+                         quote(row["filename"], safe=""))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(blob)))
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def upload(self, ident):
+        name = artifact_name(self.headers.get("X-Filename", ""))
+        length = self.headers.get("Content-Length", "")
+        task = self.headers.get("X-Task-ID")
+        if (self.headers.get_all("Transfer-Encoding") or not name or
+                len(self.headers.get_all("Content-Length", [])) != 1 or
+                not re.fullmatch("[0-9]{1,18}", length)):
+            return self.send_json(400, {"error": "invalid name or length"})
+        size = int(length)
+        if size > MAX_ARTIFACT:
+            return self.send_json(413, {"error": "file too large"})
+        if task is not None:
+            if ident.get("guest") or ident["role"] not in CLOUD_ROLES:
+                return self.send_json(403, {"error": "task access denied"})
+            if not re.fullmatch("[1-9][0-9]{0,17}", task):
+                return self.send_json(400, {"error": "invalid task"})
+            task = int(task)
+            with closing(readonly()) as c:
+                if not c.execute("SELECT 1 FROM tasks WHERE id=? AND privacy='public'",
+                                 (task,)).fetchone():
+                    return self.send_json(404, {"error": "unknown task"})
+        blob = self.rfile.read(size)
+        if len(blob) != size:
+            return self.send_json(400, {"error": "incomplete file"})
+        key = secrets.token_hex(16)
+        meta = dict(id=key, filename=name, size=size, sha256=hashlib.sha256(blob).hexdigest(),
+                    uploader=ident["actor_id"], created_at=now(), task_id=task)
+        try:
+            with artifact_dir() as root:
+                fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=root)
+                try:
+                    with os.fdopen(fd, "wb") as dst:
+                        dst.write(blob)
+                    with closing(db()) as c, c:
+                        c.execute("INSERT INTO artifacts VALUES"
+                                  "(:id,:filename,:size,:sha256,:uploader,:created_at,:task_id)", meta)
+                except Exception:
+                    os.unlink(key, dir_fd=root)
+                    raise
+        except (OSError, sqlite3.Error):
+            return self.send_json(503, {"error": "storage unavailable"})
+        return self.send_json(201, meta)
+
+    def do_DELETE(self):
+        self.__dict__.pop("_request_identity", None)
+        return self.artifacts("DELETE")
+
     def do_GET(self):
         self.__dict__.pop("_request_identity", None)
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
+        if path == "/":
+            return self.page()
+        if path == "/overview":
+            ident = self.require_seat()
+            if not ident: return
+            if self.path != "/overview":
+                return self.send_json(400, {"error": "unexpected query"})
+            with closing(readonly()) as c:
+                result = overview(c, ident)
+            return self.send_json(200, result)
+        if path == "/artifacts" or path.startswith("/artifacts/"):
+            return self.artifacts("GET")
         if path == "/has_discussion":
             ident = self.require_seat()
             if not ident: return
@@ -842,6 +1113,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.__dict__.pop("_request_identity", None)
+        if self.path.startswith("/artifacts"):
+            return self.artifacts("POST")
+        action = GUEST_ACTION.fullmatch(self.path)
+        if action:
+            return self.change_guest(*action.groups())
         data = self.body()
         if not isinstance(data, dict):
             return self.send_json(400, {"error": "bad json"})

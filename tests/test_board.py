@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -676,15 +677,10 @@ class TestConfig(unittest.TestCase):
 
 
 class TestZeroHardcoding(unittest.TestCase):
-    # Built from character codes so neither source nor bytecode contains the private strings.
-    PRIVATE = ["".join(map(chr, codes)) for codes in (
-        (49, 48, 48, 46, 56, 50, 46, 55, 52, 46, 50, 53),
-        (116, 97, 105, 108, 98, 55, 51, 54, 100, 97),
-        (102, 111, 120), (115, 97, 107, 105),
-        (120, 105, 110, 103, 108, 105, 110, 103), (108, 105, 110, 103, 108, 97, 110),
-        (115, 97, 110, 100, 114, 111, 110, 101), (99, 111, 108, 117, 109, 98, 105, 110, 97),
-        (110, 97, 103, 97, 116, 111), (97, 115, 116, 114, 97, 108), (109, 117, 115, 101),
-        (26143, 38083), (38083, 20848), (26705, 22810, 28142), (38271, 38376), (29577, 29392))]
+    # Deployment-specific deny lists belong outside the public repository.
+    PRIVATE = os.environ.get("ROUNDTABLE_PRIVATE_TERMS", "").casefold().split()
+    ADDRESS = re.compile(r"(?<![0-9.])(?:10\.[0-9]{1,3}|192\.168|172\.(?:1[6-9]|2[0-9]|3[01])|"
+                         r"100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.[0-9]{1,3}\.[0-9]{1,3}\b")
     SKIP_DIRS = {".git", "secrets", "data", "__pycache__"}
 
     def files(self):
@@ -698,16 +694,15 @@ class TestZeroHardcoding(unittest.TestCase):
         for path in self.files():
             with open(path, encoding="utf-8", errors="ignore") as f:
                 text = f.read().lower()
-            for word in self.PRIVATE:
-                if word.lower() in text:
-                    hits.append((os.path.relpath(path, ROOT), word))
+            if self.ADDRESS.search(text) or any(word in text for word in self.PRIVATE):
+                hits.append(os.path.relpath(path, ROOT))
         self.assertEqual(hits, [])
 
     def test_code_has_no_absolute_home_or_system_lib_paths(self):
         for name in ("board.py", "resident_store.py", os.path.join("scripts", "init_tokens.py")):
             with open(os.path.join(ROOT, name), encoding="utf-8") as f:
                 text = f.read()
-            for bad in ("/home/", "/usr/local/", "tailscale", "pymysql", "".join(map(chr, (97, 115, 116, 114, 97, 108)))):
+            for bad in ("/home/", "/usr/local/", "tailscale", "pymysql"):
                 self.assertNotIn(bad, text, f"{name}: {bad}")
 
     def test_no_committed_secrets(self):
@@ -728,13 +723,14 @@ class TestZeroHardcoding(unittest.TestCase):
             with open(path, encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             for v in values:
-                self.assertNotIn(v, text, path)
+                self.assertFalse(v in text, path)
 
     def test_stdlib_only(self):
         import ast
         allowed = set(sys.stdlib_module_names) | {"resident_store", "board"}
         for name in ("board.py", "resident_store.py", os.path.join("scripts", "init_tokens.py")):
-            tree = ast.parse(open(os.path.join(ROOT, name), encoding="utf-8").read())
+            with open(os.path.join(ROOT, name), encoding="utf-8") as source:
+                tree = ast.parse(source.read())
             for node in ast.walk(tree):
                 mods = []
                 if isinstance(node, ast.Import):
